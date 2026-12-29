@@ -868,8 +868,8 @@
 
     <script>
         // Configuration
-        const API_BASE_URL = 'http://localhost:8000'; // Backend API URL
-        const STATIC_URL = 'http://localhost:8000/static'; // Static files URL
+        const API_BASE_URL = location.port === '8080' ? 'http://localhost:8000' : location.origin; // same address as the page
+        const STATIC_URL = API_BASE_URL + '/static'; // Static files URL
         
         let selectedDatasetFile = null;
         let selectedQueryFile = null;

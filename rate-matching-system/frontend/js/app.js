@@ -1,8 +1,8 @@
 // Global configuration
 const App = {
     config: {
-        API_BASE_URL: 'http://localhost:8000',
-        STATIC_URL: 'http://localhost:8000/static'
+        API_BASE_URL: '',
+        STATIC_URL: '/static'
     },
     state: {
         selectedDatasetFile: null,

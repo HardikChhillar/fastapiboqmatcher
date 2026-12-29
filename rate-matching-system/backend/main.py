@@ -294,23 +294,11 @@ except LookupError:
 openai.api_key = os.getenv("OPENAI_API_KEY")
 
 # FIXED: Dataset Rate Conversion Logic
-DATASET_CONVERSION_FACTORS = {
-    # Linear conversions (Meter ↔ Feet)
-    ('mtr', 'feet'): 3.37,
-    ('feet', 'mtr'): 3.37,
-    ('rmt', 'rft'): 3.37,
-    ('rft', 'rmt'): 3.37,
-    
-    # Area conversions (Square metre ↔ Square feet)
-    ('sqm', 'sqft'): 10.76,
-    ('SQM','sft'): 10.76,
-    ('sqft', 'sqm'): 10.76,
-    ('sqmtr', 'sft'): 10.76,   # Critical: Your dataset uses "Sqmtr" and query uses "sft"
-    ('sft', 'sqmtr'): 10.76,
-    
-    # Volume conversions (Cubic metre ↔ Cubic feet)
-    ('cum', 'cuft'): 35.31,
-    ('cuft', 'cum'): 35.31,
+# Size of each unit in the metric unit of the same kind. A rate per unit scales with the size of the unit.
+UNIT_SIZES = {
+    "area": {"sqm": 1.0, "sqmtr": 1.0, "sqft": 1 / 10.7639, "sft": 1 / 10.7639},
+    "length": {"mtr": 1.0, "feet": 0.3048},
+    "volume": {"cum": 1.0, "cumtr": 1.0, "cuft": 1 / 35.3147},
 }
 
 # Enhanced unit aliases to normalize unit names
@@ -920,54 +908,13 @@ def function2_convert_rate_by_unit(rate: float, from_unit: str, to_unit: str) ->
             logger.info(f"Same units, no conversion needed: {rate}")
             return float(rate)
         
-        # Check if conversion exists in our dataset conversion factors
-        conversion_key = (from_unit_norm, to_unit_norm)
-        
-        if conversion_key in DATASET_CONVERSION_FACTORS:
-            factor = DATASET_CONVERSION_FACTORS[conversion_key]
-            logger.info(f"Found conversion factor: {factor} for {conversion_key}")
-            
-            # Apply conversion logic based on your table
-            if from_unit_norm in ('sqmt','sqmtr','sqm','SQM')  and to_unit_norm in ('sft','sqft'):
-                # Sqmtr → sft: Divide by 10.76 (350 Sqmtr → 32.53 sft)
-                converted_rate = rate / factor
-                logger.info(f"Sqmtr to sft conversion: {rate} / {factor} = {converted_rate}")
-                
-            elif from_unit_norm in ('sft','sqft') and to_unit_norm in ('sqmtr','sqm','SQM','sqmt'):
-                # sft → Sqmtr: Multiply by 10.76 (32.53 sft → 350 Sqmtr)
-                converted_rate = rate * factor
-                logger.info(f"sft to Sqmtr conversion: {rate} * {factor} = {converted_rate}")
-                
-            elif from_unit_norm in ('mtr','meter') and to_unit_norm in ('feet','ft'):
-                # Mtr → Feet: Divide by 3.37
-                converted_rate = rate / factor
-                logger.info(f"Mtr to feet conversion: {rate} / {factor} = {converted_rate}")
-                
-            elif from_unit_norm in ('feet','ft') and to_unit_norm in ('mtr','meter'):
-                # Feet → Mtr: Multiply by 3.37
-                converted_rate = rate * factor
-                logger.info(f"Feet to Mtr conversion: {rate} * {factor} = {converted_rate}")
-                
-            elif from_unit_norm in ('cum','cumtr') and to_unit_norm in ('cuft','cubic feet'):
-                # Cum → Cuft: Divide by 35.31
-                converted_rate = rate / factor
-                logger.info(f"Cum to cuft conversion: {rate} / {factor} = {converted_rate}")
-                
-            elif from_unit_norm in ('cuft','cubic feet') and to_unit_norm in ('cum','cumtr'):
-                # Cuft → Cum: Multiply by 35.31
-                converted_rate = rate * factor
-                logger.info(f"Cuft to cum conversion: {rate} * {factor} = {converted_rate}")
-            
-            else:
-                logger.warning(f"Conversion key found but no logic defined for {conversion_key}")
-                return None
-                
-            return float(converted_rate)
-        
-        # If no conversion found, log warning and return None
+        for sizes in UNIT_SIZES.values():
+            if from_unit_norm in sizes and to_unit_norm in sizes:
+                return float(rate) * sizes[to_unit_norm] / sizes[from_unit_norm]
+
         logger.warning(f"No conversion available from {from_unit} to {to_unit}")
         return None
-        
+
     except Exception as e:
         logger.error(f"Unit conversion error from {from_unit} to {to_unit}: {e}")
         return None
@@ -1222,6 +1169,9 @@ async def query_rate(file: UploadFile = File(...)):
         raise HTTPException(status_code=400, detail="File must be Excel format (.xlsx or .xls)")
     
     try:
+        if not openai.api_key:
+            raise HTTPException(status_code=503, detail="OPENAI_API_KEY is not set. Add it to .env and restart the server.")
+
         # Read uploaded Excel file
         contents = await file.read()
         query_df = pd.read_excel(BytesIO(contents))
@@ -1339,11 +1289,11 @@ async def query_rate(file: UploadFile = File(...)):
                                 processing_log.append(f"Row {idx + 1}: Rate converted from {dataset_unit} to {query_unit}, original={dataset_rate}, converted={converted_rate}")
                                 conversions_made += 1
                             else:
-                                # Conversion failed - keep original rate but note the issue
-                                query_df.at[idx, 'rate'] = dataset_rate
-                                processing_log.append(f"Row {idx + 1}: Unit conversion failed from {dataset_unit} to {query_unit}, kept original rate={dataset_rate}")
+                                # No known conversion: leave the rate blank rather than write it in the wrong unit
+                                query_df.at[idx, 'matched_description'] = f"{matched_desc} [rate not filled: no conversion from {dataset_unit} to {query_unit}]"
+                                processing_log.append(f"Row {idx + 1}: No conversion from {dataset_unit} to {query_unit}, rate left blank")
                         
-                        rates_filled += 1
+                        rates_filled += 0 if pd.isna(query_df.at[idx, "rate"]) else 1
                         
                         # Create match log entry
                         match_log = {
@@ -1353,7 +1303,7 @@ async def query_rate(file: UploadFile = File(...)):
                             "query_unit": query_unit,
                             "matched_unit": dataset_unit,
                             "rate": dataset_rate,
-                            "converted_rate": query_df.at[idx, 'rate'],
+                            "converted_rate": None if pd.isna(query_df.at[idx, 'rate']) else query_df.at[idx, 'rate'],
                             "status": "MATCHED",
                             "unit_mismatch": query_unit_norm != dataset_unit_norm
                         }
@@ -1440,6 +1390,8 @@ async def query_rate(file: UploadFile = File(...)):
         
         return response
         
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error processing query: {e}")
         raise HTTPException(status_code=500, detail=f"Error processing query: {str(e)}")
